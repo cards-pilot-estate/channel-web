@@ -1,5 +1,7 @@
 # Working on this repository (assisted sessions)
 
+Before choosing or expanding work, read `../card-onboarding-platform/CLAUDE.md` § **Default focus: our onboarding MVP**. Apply that project scope policy: onboarding depth, bounded bank simulators and real infrastructure. Keep this repository's Channel ownership and the rules below.
+
 Read first: `README.md`, then in the platform repository `docs/channels/web-channel.md` and `docs/channels/README.md` (rulings).
 
 ## Rules
