@@ -2,6 +2,11 @@
 # Live journey through the real chain: browser -> Traefik -> channel-web BFF -> API gateway ->
 # otp-service and onboarding-service. Acts like a browser (cookie jar, CSRF header). Reads the code
 # from otp-service's test hook (dev only) through a port-forward, as a tester reads the simulated phone.
+# CP-01: after the customer accepts, the same application id must end exactly as the platform's
+# contracts/testdata/personas.yaml says for `approve`, checked by the platform's scripts/gate-lib.sh:
+# internal status from the ops API, billable bureau enquiries, accounts opened, card-operations
+# hand-off. Needs the platform checkout (PLATFORM_DIR, default ../card-onboarding-platform);
+# PERSONAS_FILE overrides the expected outcomes, as for the platform's own gate.
 set -uo pipefail
 ENV="${1:-dev}"
 WEB="${WEB_URL:-https://web.$ENV.localtest.me}"
@@ -24,6 +29,8 @@ field() { sed '$d' <<<"$1" | python3 -c "import sys,json; d=json.load(sys.stdin)
 
 kubectl -n "comms-$ENV" port-forward svc/otp-service 18092:8080 >/dev/null 2>&1 & PF=$!
 kubectl -n "cards-$ENV" port-forward svc/bank-simulators 18093:8081 >/dev/null 2>&1 & PF="$PF $!"
+kubectl -n "cards-$ENV" port-forward svc/onboarding-service 18094:8080 >/dev/null 2>&1 & PF="$PF $!"
+PLATFORM="${PLATFORM_DIR:-$(cd "$(dirname "$0")/../.." && pwd)/card-onboarding-platform}"
 sleep 2
 # Persona pin (P01, approval): the bureau simulator answers HIGH_VALUE for this PAN.
 PAN_HASH=$(printf '%s' "$PAN" | shasum -a 256 | cut -d' ' -f1)
@@ -49,9 +56,9 @@ for s in "about-you|{\"fullName\":\"Journey Test\",\"pan\":\"$PAN\",\"dateOfBirt
   check "section ${s%%|*} is saved" 200 "$(code "$R")"; V=$(field "$R" "['rowVersion']")
 done
 R=$(req POST /bff/drafts/current/submission); check "the application is submitted through the gateway" 202 "$(code "$R")"
-APP=$(field "$R" "['applicationId']"); echo "      reference $(field "$R" "['applicationRef']")"
+APP_ID=$(field "$R" "['applicationId']"); echo "      reference $(field "$R" "['applicationRef']")"
 poll() { STATUS=""; for wait in 3 5 10 30; do
-  sleep "$wait"; R=$(req GET "/bff/applications/$APP/status"); STATUS=$(field "$R" "['customerStatus']")
+  sleep "$wait"; R=$(req GET "/bff/applications/$APP_ID/status"); STATUS=$(field "$R" "['customerStatus']")
   case "$STATUS" in APPROVED|DECLINED|UNDER_REVIEW|CLOSED|OFFER_READY) break ;; esac
 done; }
 poll
@@ -59,14 +66,32 @@ check "the approved persona gets an offer to accept (W10.04)" OFFER_READY "$STAT
 OFFER_ID=$(field "$R" "['offer']['offerId']"); TERMS=$(field "$R" "['offer']['termsHash']")
 echo "      offer: limit $(field "$R" "['offer']['creditLimit']"), annual fee $(field "$R" "['offer']['annualFee']")"
 ANSWER="{\"decision\":\"ACCEPT\",\"offerId\":\"$OFFER_ID\",\"termsHash\":\"$TERMS\"}"
-R=$(req POST "/bff/applications/$APP/offer" "$ANSWER"); check "an answer without a fresh code is refused" 403 "$(code "$R")"
+R=$(req POST "/bff/applications/$APP_ID/offer" "$ANSWER"); check "an answer without a fresh code is refused" 403 "$(code "$R")"
 R=$(req POST /bff/auth/step-up/send); check "a step-up code is sent" 202 "$(code "$R")"
 OTP=$(curl -s "http://127.0.0.1:18092/sim-admin/v1/test/last-code?msisdn=%2B91$MOBILE" | python3 -c 'import sys,json; print(json.load(sys.stdin)["code"])')
 R=$(req POST /bff/auth/step-up/verify "{\"code\":\"$OTP\"}"); check "the step-up code is verified" 200 "$(code "$R")"
-R=$(req POST "/bff/applications/$APP/offer" "$ANSWER"); check "the customer accepts the exact offer" 200 "$(code "$R")"
+R=$(req POST "/bff/applications/$APP_ID/offer" "$ANSWER"); check "the customer accepts the exact offer" 200 "$(code "$R")"
 poll
 check "the accepted offer is booked" APPROVED "$STATUS"
 echo "      customer status: $STATUS"
+
+# The customer status APPROVED also covers CORE_BANKING_COMPLETED and LEGACY_MIRROR_FAILED, so the
+# internal facts are checked for this same application id.
+APP=http://127.0.0.1:18094 MOCK=http://127.0.0.1:18093
+OPS=$(SCRIPTED=1 bash "$PLATFORM/scripts/token.sh" "$ENV" ops.l1)
+# shellcheck source=/dev/null
+source "$PLATFORM/scripts/gate-lib.sh"
+INTERNAL=""
+for _ in $(seq 1 30); do
+  INTERNAL=$(internal_status "$APP_ID")
+  case "$INTERNAL" in COMPLETED|REJECTED|PENDING_REVIEW|KYC_FAILED|BUREAU_CHECK_FAILED|CORE_BANKING_FAILED|WAITING_DEPENDENCY) break ;; esac
+  sleep 2
+done
+check "internal status from the ops API" "$(expected approve status)" "$INTERNAL"
+check "the audit trail records the acceptance" yes "$(timeline_has "$APP_ID" OFFER_ACCEPTED)"
+check "billable bureau enquiries" "$(expected approve enquiries)" "$(bureau_calls "$APP_ID")"
+check "accounts opened by core banking" "$(expected approve accounts)" "$(account_count "$APP_ID")"
+check "card-operations hand-off recorded" "$(expected approve handoff)" "$(handoff_of "$APP_ID")"
 R=$(req GET /bff/applications); check "the application is listed for its owner" 1 "$(field "$R" "['applications'].__len__()")"
 
 # Another customer cannot see it.
@@ -75,7 +100,7 @@ MOBILE="8$(printf '%09d' $((RANDOM * 30000 + RANDOM)))"
 req GET /bff/session >/dev/null; req POST /bff/auth/otp/send "{\"mobile\":\"$MOBILE\"}" >/dev/null
 OTP=$(curl -s "http://127.0.0.1:18092/sim-admin/v1/test/last-code?msisdn=%2B91$MOBILE" | python3 -c 'import sys,json; print(json.load(sys.stdin)["code"])')
 req POST /bff/auth/otp/verify "{\"code\":\"$OTP\"}" >/dev/null
-R=$(req GET "/bff/applications/$APP/status"); check "another customer gets not-found" 404 "$(code "$R")"
+R=$(req GET "/bff/applications/$APP_ID/status"); check "another customer gets not-found" 404 "$(code "$R")"
 R=$(req POST /bff/logout); check "sign out" 200 "$(code "$R")"
 R=$(req GET /bff/applications); check "after sign-out the API needs a session" 401 "$(code "$R")"
 
